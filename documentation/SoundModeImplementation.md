@@ -254,9 +254,23 @@ wins the global max**. The symptom was a readout flapping `100 → 50 → 25` ev
 folding off — i.e. the bug was *not* the fold classifier (§6) but the raw peak pick.
 
 The fix (`AutocorrelationTempoEstimator.Analyze`): after the global-max lag `L` is found,
-test its divisor lags `L/2, L/3, L/4`. If a divisor lands on a clear **local-maximum**
-peak whose strength is ≥ `SubharmonicPeakFraction` (0.30) of the global peak, promote to
-the **shortest** such lag (largest factor ⇒ fastest tempo ⇒ true fundamental). Key details:
+test its divisor lags `L/2 … L/5` (`MaxSubharmonicFactor = 5`). If a divisor lands on a
+clear **local-maximum** peak whose strength is ≥ `SubharmonicPeakFraction` (0.30) of the
+global peak, promote to the **shortest** such lag (largest factor ⇒ fastest tempo ⇒ true
+fundamental). Key details:
+
+- The factor ceiling was **4 → 5** after capture `osf-20260616-071946` (a real 206 BPM
+  metronome accented every 5th click) repeatedly read **41 BPM = 206/5**. Fast tempos have a
+  tiny fundamental lag (~50 samples at 5.8 ms/hop), so the 5× subharmonic lag (~251) still
+  sits well inside the window and can win the global max; capped at 4 it was uncorrectable.
+  This is a same-cycle relabel — **no added detection lag** (the window, recency τ, and the
+  smoother's confirmation gate are untouched). Guarded by
+  `Analyze_FastAccentedMetronome_ReportsBeatNotFifthSubharmonic` (reads 41 without the fix).
+  Not pushed to 6: divisor lags get too close to the noise floor, widening the
+  mis-promotion surface for genuinely slow tempos. A residual ½-tempo case (the same capture
+  occasionally read **102 = 206/2** on a single cycle) is *not* fixed by the higher factor —
+  there the fundamental peak fell below the 0.30 guard on that cycle; chasing it means
+  lowering `SubharmonicPeakFraction` globally, which needs more than one capture to validate.
 
 - The divisor is searched over a **±3-sample neighbourhood** (`SubharmonicSearchRadius`),
   because integer rounding of `L/factor` (e.g. `207/2 = 104` vs. the real peak at `103`)

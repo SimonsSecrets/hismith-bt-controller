@@ -116,6 +116,21 @@ public class AutocorrelationTempoEstimatorTests
         Assert.InRange(result.Bpm, 97, 103);
     }
 
+    [Fact]
+    public void Analyze_FastAccentedMetronome_ReportsBeatNotFifthSubharmonic()
+    {
+        // Regression for capture osf-20260616-071946: a real 206 BPM metronome whose
+        // accented click recurs every 5 beats injected a strong 5× subharmonic. The
+        // fundamental lag at this tempo is tiny (~50 samples at 5.8 ms/hop), so the 5×
+        // lag (~251) still sits inside the window and won the global-max race; with the
+        // subharmonic search capped at 4 it was uncorrectable and the readout dropped to
+        // 41 BPM on ~1 in 6 cycles. The fast path runs unfolded (metronome regime), and
+        // production raises maxBpm to 360, so mirror both here.
+        var est = new AutocorrelationTempoEstimator(15.0, 360.0, 120.0, 0.5);
+        var result = est.Analyze(AccentedTrain(206, accentEvery: 5, weakMag: 0.2), HopMs, fold: false);
+        Assert.InRange(result.Bpm, 200, 212);
+    }
+
     // Build an OSF whose older half is a `oldBpm` train and whose recent half (the
     // newest samples) is a `newBpm` train, modelling a metronome that just changed
     // tempo. Reuses the same triangular onset kernel as ImpulseTrain.

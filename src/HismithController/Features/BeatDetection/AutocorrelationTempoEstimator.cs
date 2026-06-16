@@ -42,9 +42,14 @@ public sealed class AutocorrelationTempoEstimator
     private const double SubharmonicPeakFraction = 0.30;
 
     // Largest integer subdivision considered when undoing a sub-tempo pick: a global
-    // peak up to 4× the true period (e.g. a 25 BPM read of a 100 BPM click) is folded
-    // back up. Beyond ¼ the divisor lags get too close to the noise floor to trust.
-    private const int MaxSubharmonicFactor = 4;
+    // peak up to 5× the true period (e.g. a 41 BPM read of a 206 BPM click) is folded
+    // back up. Fast tempos have a tiny fundamental lag, so their 5× subharmonic lag
+    // still sits well inside the window and can win the global-max race; 4 left that
+    // case (real metronome at 206 → repeated 41 BPM dips) uncorrectable. Beyond 5× the
+    // divisor lags get too close to the noise floor to trust. The exact-divisor +
+    // local-max + SubharmonicPeakFraction guard keeps the extra factor from mis-promoting
+    // genuinely slow tempos (their lag/5 position lands on a trough).
+    private const int MaxSubharmonicFactor = 5;
 
     // Half-width (in lag samples) of the neighbourhood searched around L/factor, to
     // absorb the integer rounding of the division and any sub-sample offset of the peak.
