@@ -457,13 +457,32 @@ These guards exist because of concrete bugs:
 - `HasAudio` is held true for `AudioHoldMs = 4000 ms` after each beat to bridge sparse/slow
   sources, then falls back to the live capture state. This is why stopping audio takes a
   few seconds to surface the idle overlay.
-- `BeatTick` / `BeatPulse` drive the live dot + ring animation. They are paced by a
-  `DispatcherTimer` whose interval is the beat period (`60000/LiveBpm` ms), **not** by the
-  discrete onsets — so the visual pulse matches the displayed BPM instead of the (denser,
-  jittery) raw onset rate. The timer runs only while `IsActivelyDriving` (device driving
-  enabled + audio) and `LiveBpm > 0`, and restarts only when `LiveBpm` actually changes to
-  avoid resetting its phase. Note: `IsDrivingDevice` gates *driving the device*, not detection
-  — the Music BPM readout updates whenever `HasAudio`, independent of the play/pause toggle.
+- `BeatTick` / `BeatPulse` drive the live dot + ring animation. The flash is fired **purely on the
+  detected onset** (`OnBeatDetected` → `FirePulse`), so it lands *on* the beat: the onset comes off
+  the same audio frames as the spectrum, so it is already aligned to the audio, with no prediction
+  step and therefore no lag. `LiveBpm` is **not** used to time the flash — only for the refractory
+  gate below. The pulse runs only while `IsActivelyDriving` (device driving enabled + audio) and
+  `LiveBpm > 0`. Note: `IsDrivingDevice` gates *driving the device*, not detection — the Music BPM
+  readout updates whenever `HasAudio`, independent of play/pause.
+  - **Refractory gate (`PulseGateFraction = 0.7`):** onsets fire on every kick/snare transient
+    (many per beat on dense music). The gate ignores any onset arriving less than 0.7 of a beat
+    after the last pulse, collapsing them to one flash per beat while leaving room for onset timing
+    jitter. It only *suppresses* onsets — it never adds a pulse. It uses a monotonic `Stopwatch`
+    (`_pulseClock`), not `DateTimeOffset`. `_pulseActive` resets the gate's last-pulse time on the
+    rising edge of "actively pulsing" so the first onset after activation fires immediately.
+  - **No BPM-paced fallback.** An earlier version added a `DispatcherTimer` heartbeat that fired a
+    pulse if no onset arrived within ~one beat period, to bridge quiet/undetected beats. It was
+    removed: near the beat period it dropped extra, slightly-misaligned pulses at high BPM whenever
+    an onset ran marginally late. A quiet/missed beat now simply produces no flash until the next
+    detected onset.
+  - **History (why not a predicted/BPM-paced pulse):** earlier versions paced the flash off a
+    `DispatcherTimer` at `60000/LiveBpm` and tried to phase-correct it (a PLL, even one that learned
+    the period from onset spacing). Pacing off a *predicted* beat means any period error becomes a
+    standing phase lag — worst at low BPM, where one integer-BPM step is tens of ms
+    (`d(period)/dBPM = 60000/BPM²`). Firing the flash on the onset itself sidesteps prediction
+    entirely, so there is no standing lag at any tempo. Trade-off: on heavily syncopated music a
+    flash can occasionally land on an off-beat hit; the gate plus the kick/bass-band onset focus
+    keep that rare, and clear beats / metronomes are exact.
 - All audio-thread callbacks marshal to the dispatcher before touching observable state.
 
 ### 8.1 Thrust rhythm → device BPM (Phase 4.1)

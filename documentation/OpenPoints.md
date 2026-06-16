@@ -134,7 +134,7 @@ is packaging, not behavior: the binary is unsigned.
       ("Connecting to" / "Connected to"). The real name still flows to the UI state for display;
       only the log arguments are masked. RSSI is still logged. Covered by `BleLogTests`.
 
-## 5. Sound mode visualizer beat display 
+## 5. Sound mode visualizer beat display ✅ Resolved
 Make the sound mode visualizer beats align with the detected beats (instead of the calculated bpm).
 
 ## 6. Sound mode safety ramp ✅ Resolved

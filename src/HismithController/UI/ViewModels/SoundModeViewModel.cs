@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -86,17 +87,28 @@ public partial class SoundModeViewModel : ObservableObject
             ? AudioHoldMaxMs
             : (int)Math.Clamp(DropoutBeats * 60000.0 / bpm, AudioHoldMinMs, AudioHoldMaxMs);
 
-    // Drives the visual beat pulse (ring + live dot) from the detected BPM rather
-    // than from raw onset events. Onsets fire on every kick/snare transient, which
-    // diverges from the autocorrelation tempo shown in the readout; pacing the pulse
-    // off LiveBpm keeps the indicator and the number on the same source. Interval is
-    // the beat period (60000/BPM ms), recomputed whenever LiveBpm changes.
-    private readonly DispatcherTimer _pulseTimer;
+    // The visual beat pulse (ring + live dot) fires purely on the detected onset (OnBeatDetected),
+    // so the flash lands *on* the beat — the onset is derived from the same audio frames as the
+    // spectrum, so it is aligned to the audio for free, with no prediction and therefore no lag.
+    // There is no BPM-paced fallback heartbeat: a timer firing near the beat period drops extra,
+    // slightly-misaligned pulses at high BPM whenever an onset runs marginally late. LiveBpm is used
+    // only for the refractory gate below, never to time the flash.
+    //
+    // Refractory gate: ignore onsets that arrive less than PulseGateFraction of a beat after the last
+    // pulse, so the many transients per beat on dense music (and any double-trigger) collapse to one
+    // flash per beat rather than a flicker. 0.7 leaves room for onset timing jitter while still
+    // rejecting clearly intra-beat hits. The gate only *suppresses* onsets; it never adds a pulse.
+    private const double PulseGateFraction = 0.7;
 
-    // BPM the _pulseTimer interval is currently set for. Lets UpdatePulseTimer skip
-    // restarting (which would reset the pulse phase) when LiveBpm re-reports the same
-    // value, while still re-syncing on an actual tempo change.
-    private int _pulseTimerBpm;
+    // Monotonic clock for the refractory gate. A Stopwatch, not DateTimeOffset, so wall-clock
+    // adjustments can't disturb pulse timing. _lastPulseMs is the clock time of the last fired pulse
+    // (-inf so the first onset after activation always passes the gate). _periodMs is the beat
+    // period (60000/LiveBpm), refreshed when LiveBpm changes. _pulseActive tracks whether the gate
+    // is live, so _lastPulseMs is reset only on the rising edge of "actively pulsing".
+    private readonly Stopwatch _pulseClock  = Stopwatch.StartNew();
+    private double             _lastPulseMs = double.NegativeInfinity;
+    private double             _periodMs;
+    private bool               _pulseActive;
 
     // Fired on the UI thread on each beat while driving the device, for the
     // code-behind to trigger imperative animations (ring scale + opacity) that
@@ -241,9 +253,6 @@ public partial class SoundModeViewModel : ObservableObject
 
         _audioHoldTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(AudioHoldMaxMs) };
         _audioHoldTimer.Tick += OnAudioHoldTimerTick;
-
-        _pulseTimer = new DispatcherTimer();
-        _pulseTimer.Tick += OnPulseTimerTick;
 
         _persistTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         _persistTimer.Tick += OnPersistTimerTick;
@@ -416,26 +425,47 @@ public partial class SoundModeViewModel : ObservableObject
         _ = device.SetTargetBpmAsync(commanded);
     }
 
-    // (Re)starts or stops the BPM-driven pulse timer to match the current state.
-    // Pulses only while actively driving (device-driving enabled + audio) and a
-    // tempo is known; restarts only on an actual BPM change to avoid continually
-    // resetting the pulse phase as LiveBpm re-reports the same value every beat.
+    // Monotonic millisecond clock for the refractory gate. Not DateTimeOffset: wall-clock
+    // adjustments must not disturb pulse timing.
+    private double NowMs => _pulseClock.Elapsed.TotalMilliseconds;
+
+    // Tracks the current beat period for the refractory gate and arms/disarms the onset-driven
+    // pulse. Pulses only while actively driving (device-driving enabled + audio) and a tempo is
+    // known. On the rising edge of that condition, reset _lastPulseMs so the first onset fires
+    // immediately instead of being gated against a stale time. The flash itself is fired by the
+    // onsets in OnBeatDetected — there is no timer here.
     private void UpdatePulseTimer()
     {
         if (IsActivelyDriving && LiveBpm > 0)
         {
-            if (_pulseTimerBpm == LiveBpm && _pulseTimer.IsEnabled) return;
-
-            _pulseTimerBpm       = LiveBpm;
-            _pulseTimer.Interval = TimeSpan.FromMilliseconds(60000.0 / LiveBpm);
-            _pulseTimer.Stop();   // restart so the new interval takes effect immediately
-            _pulseTimer.Start();
+            _periodMs = 60000.0 / LiveBpm;
+            if (!_pulseActive)
+            {
+                _pulseActive = true;
+                _lastPulseMs = double.NegativeInfinity;
+            }
         }
         else
         {
-            _pulseTimer.Stop();
-            _pulseTimerBpm = 0;
+            _pulseActive = false;
         }
+    }
+
+    // Fires one visual pulse. Drives both the BeatTick DataTrigger (live dot) and the BeatPulse
+    // animation (ring) from the onset that triggered it.
+    private void FirePulse()
+    {
+        _lastPulseMs = NowMs;
+
+        // BeatTick: force a false→true edge even if the previous pulse never had time to reset
+        // (high BPM). Stop the reset timer first so OnBeatTickTimerTick cannot fire between the sets.
+        _beatTickTimer.Stop();
+        BeatTick = false;   // ensure the DataTrigger sees the rising edge
+        BeatTick = true;
+        _beatTickTimer.Start();
+
+        // Separate event for the imperative ring animation that restarts cleanly at any beat rate.
+        BeatPulse?.Invoke();
     }
 
     // ── Audio thread callbacks ─────────────────────────────────────────────────
@@ -477,36 +507,24 @@ public partial class SoundModeViewModel : ObservableObject
 
             // A detected beat means music is playing even if the instant is silent
             // (sparse/slow source). Keep the overlay hidden and rearm the hold window.
-            // The visual pulse itself is NOT fired here — it is paced by _pulseTimer
-            // off LiveBpm so the ring/dot match the detected BPM rather than the (often
-            // denser and jittery) raw onset rate.
             HasAudio = true;
             // Rearm the dropout window scaled to the current tempo, so a fast source
             // releases HasAudio within a few missed beats instead of a fixed 4 s.
             _audioHoldTimer.Stop();
             _audioHoldTimer.Interval = TimeSpan.FromMilliseconds(HoldMsForBpm(LiveBpm));
             _audioHoldTimer.Start();
+
+            // Fire the visual pulse on the onset itself so the flash lands on the beat (the onset
+            // shares the spectrum's audio path, so it is already aligned to the audio). The gate
+            // collapses the many transients per beat on dense music to one flash: ignore onsets that
+            // arrive within PulseGateFraction of a beat after the last pulse. HasAudio is set above,
+            // so IsActivelyDriving reflects this beat. Period is known here once LiveBpm > 0.
+            if (IsActivelyDriving && _periodMs > 0 && NowMs - _lastPulseMs >= PulseGateFraction * _periodMs)
+                FirePulse();
         });
     }
 
     // ── UI thread ─────────────────────────────────────────────────────────────
-
-    // Fires one visual pulse per beat period. Drives both the BeatTick DataTrigger
-    // (live dot) and the BeatPulse animation (ring) from the same BPM-paced source.
-    private void OnPulseTimerTick(object? sender, EventArgs e)
-    {
-        // BeatTick: force a false→true edge even if the previous tick never had time
-        // to reset (high BPM). Stop the reset timer first so OnBeatTickTimerTick cannot
-        // fire between the two sets.
-        _beatTickTimer.Stop();
-        BeatTick = false;   // ensure the DataTrigger sees the rising edge
-        BeatTick = true;
-        _beatTickTimer.Start();
-
-        // Separate event for the imperative ring animation that restarts cleanly
-        // at any beat frequency without DataTrigger cycling.
-        BeatPulse?.Invoke();
-    }
 
     private void OnBeatTickTimerTick(object? sender, EventArgs e)
     {
