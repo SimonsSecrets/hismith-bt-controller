@@ -485,6 +485,47 @@ These guards exist because of concrete bugs:
 - The `RhythmDiagram` control (`UI/Controls/RhythmDiagram.xaml`) ports the design's SVG sine
   diagram: one full sine period per `Ratio` beats over a 96×32 surface, scaled by a `Viewbox`.
 
+### 8.2 Device-output safety ramp (`DeviceSpeedRamp`, OpenPoints §6)
+
+The device is driven from a 50 ms `DispatcherTimer` (`_bleWriteTimer`) that runs only while
+`IsActivelyDriving`. Each tick `PushDeviceBpm()` computes the **target** device BPM
+(`TargetDeviceBpm` = `BeatToDeviceMapper.Map(LiveBpm, SelectedRhythm, MaxBpm)`, or 0 when not
+driving) and steps it through `DeviceSpeedRamp` (`Features/SoundMode/DeviceSpeedRamp.cs`)
+before sending. It writes to the device only when the *commanded* value changes, so a steady
+tempo produces no redundant BLE traffic.
+
+**What the ramp does.** A large **upward** jump in the commanded device BPM is approached
+gradually at a fixed maximum rate instead of being applied instantly, so the device never
+lurches from slow to fast in one step. Two real cases trigger this: a genuine large tempo
+increase in the audio, and **resuming from pause onto a fast track** (while paused the device
+sits at 0, so the first push sees a large jump from 0). Everything else — downward changes and
+small upward changes — passes straight through, so **slowing is never delayed** and the
+emergency stop (`ForceStop` → target 0) stays instant.
+
+**Why a separate stage from `TempoSmoother` (§5.6).** `TempoSmoother` gates *music-BPM*
+overshoot upstream (the transient spike thrown off during a metronome tempo change). This is a
+distinct, *device-side* limit on physical acceleration: it operates on the post-rhythm,
+post-cap value actually sent to the hardware, and it fires on genuine, corroborated jumps that
+`TempoSmoother` deliberately lets through. It also covers the pause→live jump, which never
+reaches `TempoSmoother` at all (that sees continuous music BPM, not the 0→tempo device step).
+
+**The rule** (`DeviceSpeedRamp.Advance(target)`, called once per tick):
+- `target ≤ current` → snap (downward/equal is instant).
+- upward and not already ramping and `target − current < JumpThreshold` → snap (small up is instant).
+- otherwise → step `current` toward `target` by at most `maxBpmPerTick`, latching a `_ramping`
+  flag. The latch is essential: once a ramp is in flight it keeps stepping until it reaches the
+  target **even after the remaining gap drops below the threshold** — otherwise the tail of the
+  ramp would snap in one jump. The latch also makes the **second-change-mid-ramp** edge cases
+  fall out for free: a *higher* new target keeps stepping (toward the new value); a *downward*
+  new target hits the snap branch and drops immediately.
+
+**Tuning.** `SafetyRampJumpThresholdBpm = 80` and `SafetyRampMaxBpmPerSecond = 60` (constants in
+`SoundModeViewModel`). The rate is expressed against the 50 ms tick, so 60 BPM/s = exactly
+**3 BPM/tick** — smooth, and a 0→240 ramp takes ~4 s. The commanded value is also published to
+`DeviceBpm` (an observable backing field, not the old computed property), so the on-screen
+Device stat and `DeviceSpeedPercent` **follow the ramp** rather than jumping to the target —
+the readout matches what the hardware is actually receiving. Guarded by `DeviceSpeedRampTests`.
+
 ---
 
 ## 9. Tunables (`AppSettings`)
@@ -516,6 +557,9 @@ These guards exist because of concrete bugs:
   tempo; `NoSignal` frames fire no phantom beats; `Stopped` resets the readout.
 - **`BeatToDeviceMapperTests`** — the pure ratio + rounding math (pass-through, half, quarter,
   zero, and the banker's-rounding midpoint case).
+- **`DeviceSpeedRampTests`** — the device-output safety ramp (§8.2): downward/small-up snap,
+  large-up ramps at ≤ 2 BPM/tick and reaches target, the pause→live (from 0) threshold,
+  the shrinking-gap latch, the second-change-mid-ramp edge cases, and `Reset`.
 
 ---
 

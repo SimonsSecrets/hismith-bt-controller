@@ -30,6 +30,16 @@ public partial class SoundModeViewModel : ObservableObject
     // first stop still emits an explicit 0. Read/written only on the UI thread.
     private int _lastSentBpm = -1;
 
+    // Safety ramp (OpenPoints §6): a large *upward* jump in the commanded device BPM is
+    // approached gradually instead of being applied instantly. Stepped once per BLE write
+    // tick (so the rate is expressed against BleWriteIntervalMs: 60 BPM/s = 3 BPM / 50 ms).
+    // Downward and small upward changes pass straight through, so slowing and the emergency
+    // stop stay instant. Resuming from pause onto a fast track ramps too: the device sits at
+    // 0 while paused, so the first push sees a ≥ 80 jump from 0.
+    private const int    SafetyRampJumpThresholdBpm = 80;
+    private const double SafetyRampMaxBpmPerSecond  = 60.0;
+    private readonly DeviceSpeedRamp _safetyRamp;
+
     // Debounces persistence of SelectedRhythm/MaxBpm: the cap slider fires many
     // changes per drag, so we coalesce writes to one ~400 ms after the last change
     // rather than hitting disk on every tick.
@@ -96,8 +106,6 @@ public partial class SoundModeViewModel : ObservableObject
     // True when the audio service reports Running and signal is above silence threshold.
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsActivelyDriving))]
-    [NotifyPropertyChangedFor(nameof(DeviceBpm))]
-    [NotifyPropertyChangedFor(nameof(DeviceSpeedPercent))]
     [NotifyPropertyChangedFor(nameof(IsCapActive))]
     private bool _hasAudio;
 
@@ -107,24 +115,18 @@ public partial class SoundModeViewModel : ObservableObject
     // beat detection: the visualizer and BPM readout keep updating regardless.
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsActivelyDriving))]
-    [NotifyPropertyChangedFor(nameof(DeviceBpm))]
-    [NotifyPropertyChangedFor(nameof(DeviceSpeedPercent))]
     [NotifyPropertyChangedFor(nameof(IsCapActive))]
     private bool _isDrivingDevice;
 
     // Current music BPM from the beat detector; updated on every detected beat
     // regardless of IsDrivingDevice so the readout is always current.
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DeviceBpm))]
-    [NotifyPropertyChangedFor(nameof(DeviceSpeedPercent))]
     [NotifyPropertyChangedFor(nameof(IsCapActive))]
     private int _liveBpm;
 
     // Thrust rhythm: how many detected beats make up one device stroke. Divides the
     // music BPM down to the device BPM (see BeatToDeviceMapper). Defaults to EveryBeat.
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DeviceBpm))]
-    [NotifyPropertyChangedFor(nameof(DeviceSpeedPercent))]
     [NotifyPropertyChangedFor(nameof(IsRatioBadgeVisible))]
     [NotifyPropertyChangedFor(nameof(RatioBadgeText))]
     [NotifyPropertyChangedFor(nameof(IsCapActive))]
@@ -145,24 +147,30 @@ public partial class SoundModeViewModel : ObservableObject
     // "uncapped"; speed percentages are expressed against this same scale.
     private const int FullScaleBpm = 240;
 
-    // Device BPM the mapper would apply: music BPM ÷ rhythm ratio, capped at MaxBpm
-    // (Phase 3 not wired yet, so this only feeds the stats display). 0 unless actively
-    // driving — matches the design, where the device columns read 0 while paused/silent.
-    public int DeviceBpm => IsActivelyDriving ? BeatToDeviceMapper.Map(LiveBpm, SelectedRhythm, MaxBpm) : 0;
+    // Device BPM the mapper would apply: music BPM ÷ rhythm ratio, capped at MaxBpm.
+    // 0 unless actively driving — matches the design, where the device columns read 0
+    // while paused/silent. This is the ramp *target*; the value actually commanded (and
+    // shown) is DeviceBpm, which the safety ramp moves toward this on the write loop.
+    private int TargetDeviceBpm => IsActivelyDriving ? BeatToDeviceMapper.Map(LiveBpm, SelectedRhythm, MaxBpm) : 0;
+
+    // The device BPM actually commanded right now: the safety ramp's output toward
+    // TargetDeviceBpm (OpenPoints §6). Updated by PushDeviceBpm on the write loop, so the
+    // on-screen Device stat follows the ramp rather than jumping to the target.
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DeviceSpeedPercent))]
+    private int _deviceBpm;
 
     // Device speed as a percentage (§3.3). Uses the connected device's own BpmToPercent
     // so the readout matches what the hardware actually receives (e.g. a 100-BPM-max
     // Mini reports 100 % at 100 BPM, not 42 %). Falls back to the design's fixed 240
     // full-scale when no device is connected (mock-less preview / paused-no-device).
     public int DeviceSpeedPercent =>
-        !IsActivelyDriving ? 0
+        DeviceBpm <= 0 ? 0
         : _connectedDevice.CurrentDevice is { } device ? device.BpmToPercent(DeviceBpm)
         : (int)Math.Round(DeviceBpm / (double)FullScaleBpm * 100);
 
     // User-set ceiling on the device BPM (post-ratio). 240 = uncapped (slider maximum).
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DeviceBpm))]
-    [NotifyPropertyChangedFor(nameof(DeviceSpeedPercent))]
     [NotifyPropertyChangedFor(nameof(MaxBpmPercent))]
     [NotifyPropertyChangedFor(nameof(IsCapped))]
     [NotifyPropertyChangedFor(nameof(IsCapActive))]
@@ -226,6 +234,8 @@ public partial class SoundModeViewModel : ObservableObject
         _bleWriteTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(BleWriteIntervalMs) };
         _bleWriteTimer.Tick += OnBleWriteTimerTick;
 
+        _safetyRamp = new DeviceSpeedRamp(SafetyRampJumpThresholdBpm, SafetyRampMaxBpmPerSecond, BleWriteIntervalMs);
+
         _beatTickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
         _beatTickTimer.Tick += OnBeatTickTimerTick;
 
@@ -245,6 +255,7 @@ public partial class SoundModeViewModel : ObservableObject
     public async Task InitializeAsync()
     {
         IsDrivingDevice = false;
+        _safetyRamp.Reset();   // fresh tab entry starts the device at 0, no in-flight ramp
         await _audioService.StartAsync();
     }
 
@@ -386,20 +397,23 @@ public partial class SoundModeViewModel : ObservableObject
 
     private void OnBleWriteTimerTick(object? sender, EventArgs e) => PushDeviceBpm();
 
-    // Writes the current mapper output to the device, but only when it changed since
-    // the last write (so a steady tempo produces no redundant BLE traffic). The cap
-    // to the device's physical max happens inside SetTargetBpmAsync. Direct-apply,
-    // no ramp (§3.1): TempoSmoother already gates sudden upward tempo jumps upstream
-    // (in the beat detector), so the music BPM reaching here is already smoothed.
+    // Steps the safety ramp one tick toward the current target and commands the result,
+    // writing to the device only when the commanded value changed (so a steady tempo
+    // produces no redundant BLE traffic). The ramp gates large upward jumps in the device
+    // BPM (OpenPoints §6); downward/small changes pass straight through. Note it must run
+    // every tick even when the target is steady, because an in-flight ramp keeps stepping.
+    // The cap to the device's physical max happens inside SetTargetBpmAsync. This is a
+    // device-side limit, separate from TempoSmoother, which gates music-BPM overshoot upstream.
     private void PushDeviceBpm()
     {
+        int commanded = _safetyRamp.Advance(TargetDeviceBpm);   // 0 whenever !IsActivelyDriving
+        if (commanded != DeviceBpm) DeviceBpm = commanded;      // UI stat + % follow the ramp
+
         if (_connectedDevice.CurrentDevice is not { } device) return;
+        if (commanded == _lastSentBpm) return;
 
-        int target = DeviceBpm;   // 0 whenever !IsActivelyDriving
-        if (target == _lastSentBpm) return;
-
-        _lastSentBpm = target;
-        _ = device.SetTargetBpmAsync(target);
+        _lastSentBpm = commanded;
+        _ = device.SetTargetBpmAsync(commanded);
     }
 
     // (Re)starts or stops the BPM-driven pulse timer to match the current state.

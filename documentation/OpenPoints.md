@@ -137,6 +137,18 @@ is packaging, not behavior: the binary is unsigned.
 ## 5. Sound mode visualizer beat display 
 Make the sound mode visualizer beats align with the detected beats (instead of the calculated bpm).
 
-## 6. Sound mode safety ramp
+## 6. Sound mode safety ramp ✅ Resolved
 Extermely large jumps (up) in sound mode should ramp up the device instead of be instantaneous. 
-Jumps up of 80bpm of more should trigger this safety behaviour. The ramp should be smooth and gradual, with a maximum duration of 5 seconds.
+Jumps up of 80bpm of more should trigger this safety behaviour. The ramp should be smooth and gradual, with a maximum increase of 60bpm per second.
+Resolution: Added `DeviceSpeedRamp` (`Features/SoundMode/DeviceSpeedRamp.cs`), a pure, stateful
+ramp on the *device-output* stage, stepped once per 50 ms BLE write tick by
+`SoundModeViewModel.PushDeviceBpm`. An upward jump in the commanded device BPM of **≥ 80 BPM**
+is approached at **60 BPM/s** (= 3 BPM/tick) instead of instantly; downward and small upward
+changes pass straight through, so slowing and the emergency stop stay instant. Resuming from
+pause onto a fast track ramps too (the device sits at 0 while paused, so the first push sees a
+≥ 80 jump from 0). A `_ramping` latch keeps a ramp in flight until it reaches the target even
+as the gap shrinks below 80, and handles a second BPM change mid-ramp (a higher target keeps
+stepping; a downward target snaps down). This is a device-side limit, separate from
+`TempoSmoother` (§2), which gates music-BPM overshoot upstream. The commanded value is
+published to `DeviceBpm`, so the on-screen Device stat follows the ramp. See §8.2 of
+`documentation/SoundModeImplementation.md` and `DeviceSpeedRampTests`.
