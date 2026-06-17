@@ -1,0 +1,129 @@
+name: Release
+
+# Pushing to the release branch runs the unit tests, and only if they pass AND the
+# csproj <Version> has been bumped above the latest existing tag, builds the
+# self-contained exe and publishes it as a GitHub release tagged with the version.
+on:
+  push:
+    branches: [release]
+
+permissions:
+  contents: write # required to create the git tag and the GitHub release
+
+jobs:
+  release:
+    # WPF + WinRT BLE (net8.0-windows10.0.19041.0) can only build on Windows.
+    runs-on: windows-latest
+    # PowerShell is the default shell on windows-latest; pin it so the inline
+    # scripts (and publish.ps1) run consistently.
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # need full history + all tags for the version-bump comparison
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Run unit tests
+        run: dotnet test HismithController.slnx --configuration Release
+
+      - name: Read version from csproj
+        id: version
+        run: |
+          $csproj = 'src/HismithController/HismithController.csproj'
+          $xml = [xml](Get-Content $csproj)
+          $version = ($xml.Project.PropertyGroup.Version | Where-Object { $_ }) | Select-Object -First 1
+          if ([string]::IsNullOrWhiteSpace($version)) {
+              Write-Error "Could not find <Version> in $csproj"
+              exit 1
+          }
+          $version = $version.Trim()
+          Write-Host "Release version: $version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=v$version"    >> $env:GITHUB_OUTPUT
+
+      - name: Extract changelog notes
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $lines = Get-Content 'CHANGELOG.md'
+          # Section header looks like:  ## [1.0.0] – 2026-06-XX
+          $startIndex = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "^##\s*\[$([regex]::Escape($version))\]") {
+                  $startIndex = $i
+                  break
+              }
+          }
+          if ($startIndex -lt 0) {
+              Write-Error "CHANGELOG.md has no '## [$version]' section. Add release notes for $version before releasing."
+              exit 1
+          }
+          # Collect lines until the next '## [' header (start of the next release).
+          $body = New-Object System.Collections.Generic.List[string]
+          $body.Add($lines[$startIndex]) | Out-Null
+          for ($i = $startIndex + 1; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^##\s*\[') { break }
+              $body.Add($lines[$i]) | Out-Null
+          }
+          $notes = ($body -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+              Write-Error "CHANGELOG.md section for $version is empty."
+              exit 1
+          }
+          Set-Content -Path 'release-notes.md' -Value $notes -Encoding utf8
+          Write-Host "Extracted release notes:`n$notes"
+
+      - name: Verify version was increased
+        run: |
+          $version = [version]'${{ steps.version.outputs.version }}'
+          # Tags use a 'v' prefix; consider only those and pick the highest semver.
+          $tags = git tag --list 'v*'
+          $latest = $tags |
+              ForEach-Object { $_.TrimStart('v') } |
+              Where-Object { $_ -as [version] } |
+              ForEach-Object { [version]$_ } |
+              Sort-Object |
+              Select-Object -Last 1
+          if ($null -eq $latest) {
+              Write-Host "No existing version tags - treating $version as the first release."
+          } elseif ($version -le $latest) {
+              Write-Error "Version $version is not greater than the latest released tag v$latest. Bump <Version> in the csproj."
+              exit 1
+          } else {
+              Write-Host "Version bumped: v$latest -> v$version."
+          }
+
+      - name: Publish self-contained build
+        run: ./publish.ps1 -Clean
+
+      - name: Stage release asset
+        id: asset
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $publishDir = 'src/HismithController/bin/Release/net8.0-windows10.0.19041.0/win-x64/publish'
+          $exe = Join-Path $publishDir 'HismithController.exe'
+          if (-not (Test-Path $exe)) {
+              Write-Error "Expected published exe not found at $exe"
+              exit 1
+          }
+          $asset = "HismithController-v$version.exe"
+          Copy-Item $exe $asset -Force
+          "path=$asset" >> $env:GITHUB_OUTPUT
+
+      - name: Create GitHub release and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # gh release create makes the tag at the pushed commit AND the release in
+          # one call, so the commit is tagged exactly when the release succeeds.
+          gh release create '${{ steps.version.outputs.tag }}' '${{ steps.asset.outputs.path }}' `
+            --title '${{ steps.version.outputs.tag }}' `
+            --notes-file release-notes.md `
+            --target '${{ github.sha }}'
