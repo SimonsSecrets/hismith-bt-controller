@@ -2,10 +2,32 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="clr-namespace:HismithController.ViewModels"
+             xmlns:conv="clr-namespace:HismithController.Converters"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              d:DataContext="{d:DesignInstance vm:ManualModeViewModel}"
              mc:Ignorable="d">
+
+    <UserControl.Resources>
+        <conv:BoolToVisibilityConverter x:Key="BoolToVis" />
+        <conv:StringEqualConverter x:Key="StringEqualConverter" />
+
+        <!-- Inset field border with a rose focus ring — same idiom as the hero % / BPM fields. -->
+        <Style x:Key="TimerFieldBorder" TargetType="Border">
+            <Setter Property="CornerRadius" Value="10" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,8" />
+            <Setter Property="Background" Value="{DynamicResource SurfaceSoftBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource AppBorderBrush}" />
+            <Style.Triggers>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource RoseBrush}" />
+                    <Setter Property="Background" Value="{DynamicResource SurfaceBrush}" />
+                    <Setter Property="BorderThickness" Value="2" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
 
     <StackPanel>
 
@@ -169,6 +191,133 @@
                 </DataTemplate>
             </ItemsControl.ItemTemplate>
         </ItemsControl>
+
+        <!-- ========== DIVIDER ========== -->
+        <Border Height="1" Background="{DynamicResource AppBorderBrush}"
+                Margin="0,22,0,18" />
+
+        <!-- ========== TIMER ========== -->
+        <Grid Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <TextBlock Grid.Column="0" Text="TIMER" FontSize="12" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextDimBrush}"
+                       VerticalAlignment="Center" />
+
+            <!-- Off / On segmented pill — same idiom as the Settings theme toggle. -->
+            <Border Grid.Column="1" VerticalAlignment="Center"
+                    CornerRadius="18" Padding="3"
+                    Background="{DynamicResource SurfaceSoftBrush}"
+                    BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
+                <StackPanel Orientation="Horizontal">
+                    <RadioButton Style="{StaticResource SegButton}" GroupName="TimerEnable"
+                                 IsChecked="{Binding TimerEnableChoice, Converter={StaticResource StringEqualConverter}, ConverterParameter=Off}">
+                        <TextBlock Text="Off" VerticalAlignment="Center" />
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource SegButton}" GroupName="TimerEnable"
+                                 IsChecked="{Binding TimerEnableChoice, Converter={StaticResource StringEqualConverter}, ConverterParameter=On}">
+                        <TextBlock Text="On" VerticalAlignment="Center" />
+                    </RadioButton>
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- Timer body — collapses entirely when the section is disabled. -->
+        <Border CornerRadius="12" BorderThickness="1" Padding="18,16"
+                Background="{DynamicResource SurfaceSoftBrush}"
+                BorderBrush="{DynamicResource AppBorderBrush}"
+                Visibility="{Binding TimerEnabled, Converter={StaticResource BoolToVis}}">
+            <StackPanel>
+
+                <TextBlock Text="Runs the machine for a set time, then stops. Speed is sent only while counting down."
+                           FontSize="12" Foreground="{DynamicResource TextDimBrush}"
+                           TextWrapping="Wrap" Margin="0,0,0,14" />
+
+                <!-- Time fields on the left, transport stacked on the right (compact). -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="16" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                <!-- HH : MM : SS — editable while idle, a live readout while counting. -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal"
+                            HorizontalAlignment="Left" VerticalAlignment="Center">
+                    <!-- Hours -->
+                    <StackPanel>
+                        <Border Style="{StaticResource TimerFieldBorder}" Width="66">
+                            <TextBox Text="{Binding TimerHours, UpdateSourceTrigger=LostFocus, StringFormat={}{0:00}}"
+                                     IsEnabled="{Binding CanEditTime}"
+                                     FontSize="30" FontWeight="Light"
+                                     Foreground="{DynamicResource TextBrush}"
+                                     Background="Transparent" BorderThickness="0"
+                                     TextAlignment="Center" CaretBrush="{DynamicResource RoseBrush}"
+                                     SelectionBrush="{DynamicResource RoseSoftBrush}" Padding="0" />
+                        </Border>
+                        <TextBlock Text="HRS" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextDimBrush}"
+                                   HorizontalAlignment="Center" Margin="0,4,0,0" />
+                    </StackPanel>
+
+                    <TextBlock Text=":" FontSize="28" FontWeight="Light"
+                               Foreground="{DynamicResource TextDimBrush}"
+                               VerticalAlignment="Top" Margin="8,4,8,0" />
+
+                    <!-- Minutes -->
+                    <StackPanel>
+                        <Border Style="{StaticResource TimerFieldBorder}" Width="66">
+                            <TextBox Text="{Binding TimerMinutes, UpdateSourceTrigger=LostFocus, StringFormat={}{0:00}}"
+                                     IsEnabled="{Binding CanEditTime}"
+                                     FontSize="30" FontWeight="Light"
+                                     Foreground="{DynamicResource TextBrush}"
+                                     Background="Transparent" BorderThickness="0"
+                                     TextAlignment="Center" CaretBrush="{DynamicResource RoseBrush}"
+                                     SelectionBrush="{DynamicResource RoseSoftBrush}" Padding="0" />
+                        </Border>
+                        <TextBlock Text="MIN" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextDimBrush}"
+                                   HorizontalAlignment="Center" Margin="0,4,0,0" />
+                    </StackPanel>
+
+                    <TextBlock Text=":" FontSize="28" FontWeight="Light"
+                               Foreground="{DynamicResource TextDimBrush}"
+                               VerticalAlignment="Top" Margin="8,4,8,0" />
+
+                    <!-- Seconds -->
+                    <StackPanel>
+                        <Border Style="{StaticResource TimerFieldBorder}" Width="66">
+                            <TextBox Text="{Binding TimerSeconds, UpdateSourceTrigger=LostFocus, StringFormat={}{0:00}}"
+                                     IsEnabled="{Binding CanEditTime}"
+                                     FontSize="30" FontWeight="Light"
+                                     Foreground="{DynamicResource TextBrush}"
+                                     Background="Transparent" BorderThickness="0"
+                                     TextAlignment="Center" CaretBrush="{DynamicResource RoseBrush}"
+                                     SelectionBrush="{DynamicResource RoseSoftBrush}" Padding="0" />
+                        </Border>
+                        <TextBlock Text="SEC" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextDimBrush}"
+                                   HorizontalAlignment="Center" Margin="0,4,0,0" />
+                    </StackPanel>
+                </StackPanel>
+
+                    <!-- Transport: morphing Start/Pause/Resume above Reset, right-aligned. -->
+                    <StackPanel Grid.Column="2" VerticalAlignment="Center" Width="104">
+                        <Button Style="{StaticResource PrimaryButton}"
+                                Content="{Binding TransportLabel}"
+                                Command="{Binding StartOrPauseTimerCommand}" />
+                        <Button Style="{StaticResource GhostButton}"
+                                Content="Reset"
+                                Command="{Binding ResetTimerCommand}"
+                                Margin="0,8,0,0" />
+                    </StackPanel>
+                </Grid>
+
+            </StackPanel>
+        </Border>
 
     </StackPanel>
 </UserControl>

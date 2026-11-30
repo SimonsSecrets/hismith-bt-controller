@@ -6,6 +6,13 @@ using HismithController.Devices;
 
 namespace HismithController.ViewModels;
 
+public enum ManualTimerState
+{
+    Idle,       // enabled but not counting — machine held at 0, time fields editable
+    Running,    // counting down — machine driven live
+    Paused      // frozen mid-countdown — machine held at 0
+}
+
 public partial class ManualModeViewModel : ObservableObject
 {
     private readonly IConnectedDeviceService _connectedDevice;
@@ -13,6 +20,12 @@ public partial class ManualModeViewModel : ObservableObject
     private DispatcherTimer? _rampTimer;
     private DispatcherTimer? _bleWriteDebounce;
     private DispatcherTimer? _beatPulseTimer;
+    private DispatcherTimer? _countdownTimer;
+
+    // Countdown bookkeeping (UI thread only). _initialTotalSeconds is captured at Start so
+    // Reset/finish can restore the value the countdown began from.
+    private int _remainingSeconds;
+    private int _initialTotalSeconds;
 
     public event Action? BeatPulse;
 
@@ -47,6 +60,49 @@ public partial class ManualModeViewModel : ObservableObject
 
     [ObservableProperty]
     private string _percentFieldText = "0";
+
+    // ---- Countdown Timer (Manual mode) ----
+    // Backed by a string ("On"/"Off") so it binds directly to the SegButton pill via
+    // StringEqualConverter, matching the theme toggle in Settings.
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TimerEnabled))]
+    [NotifyCanExecuteChangedFor(nameof(StartOrPauseTimerCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ResetTimerCommand))]
+    private string _timerEnableChoice = "Off";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TransportLabel))]
+    [NotifyPropertyChangedFor(nameof(CanEditTime))]
+    [NotifyCanExecuteChangedFor(nameof(StartOrPauseTimerCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ResetTimerCommand))]
+    private ManualTimerState _timerState = ManualTimerState.Idle;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(StartOrPauseTimerCommand))]
+    private int _timerHours;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(StartOrPauseTimerCommand))]
+    private int _timerMinutes = 5;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(StartOrPauseTimerCommand))]
+    private int _timerSeconds;
+
+    public bool TimerEnabled => TimerEnableChoice == "On";
+
+    // The configured countdown length from the editable fields (used before Start).
+    private int TotalConfiguredSeconds => TimerHours * 3600 + TimerMinutes * 60 + TimerSeconds;
+
+    public string TransportLabel => TimerState switch
+    {
+        ManualTimerState.Running => "Pause",
+        ManualTimerState.Paused => "Resume",
+        _ => "Start"
+    };
+
+    // Time fields may only be edited while idle; during a countdown they are a read-only readout.
+    public bool CanEditTime => TimerState == ManualTimerState.Idle;
 
     public ObservableCollection<PresetItem> Presets { get; } = [];
 
@@ -168,6 +224,8 @@ public partial class ManualModeViewModel : ObservableObject
     {
         StopRamp();
         StopBeatPulse();
+        StopCountdown();
+        TimerState = ManualTimerState.Idle;
         _targetBpm = 0;
         _settingFromRamp = true;
         DisplayedBpm = 0;
@@ -181,6 +239,10 @@ public partial class ManualModeViewModel : ObservableObject
     {
         StopRamp();
         StopBeatPulse();
+        // Cancel any countdown (covers footer Stop, disconnect, mode-switch — all call here).
+        // TimerEnableChoice is left as the user set it; only the countdown is halted.
+        StopCountdown();
+        TimerState = ManualTimerState.Idle;
         _targetBpm = 0;
         _settingFromRamp = true;
         DisplayedBpm = 0;
@@ -213,7 +275,7 @@ public partial class ManualModeViewModel : ObservableObject
             {
                 _bleWriteDebounce.Stop();
                 if (Device is { } device)
-                    _ = device.SetTargetBpmAsync(DisplayedBpm);
+                    _ = device.SetTargetBpmAsync(Gate(DisplayedBpm));
             };
         }
         _bleWriteDebounce.Stop();
@@ -264,12 +326,15 @@ public partial class ManualModeViewModel : ObservableObject
         bool atTarget = newSpeed == _rampTarget;
         int nowMs = Environment.TickCount;
         bool dueByTime = nowMs - _lastBleSentTickMs >= BleMinIntervalMs;
-        if (newSpeed != _lastBleSentBpm && (atTarget || dueByTime))
+        // Dedupe on the *gated* value so a gated ramp (timer armed but not counting) emits a
+        // single 0 rather than a stream of them as the UI value animates.
+        int commanded = Gate(newSpeed);
+        if (commanded != _lastBleSentBpm && (atTarget || dueByTime))
         {
-            _lastBleSentBpm = newSpeed;
+            _lastBleSentBpm = commanded;
             _lastBleSentTickMs = nowMs;
             if (Device is { } device)
-                _ = device.SetTargetBpmAsync(newSpeed);
+                _ = device.SetTargetBpmAsync(commanded);
         }
 
         if (atTarget)
@@ -304,5 +369,144 @@ public partial class ManualModeViewModel : ObservableObject
     {
         _rampTimer?.Stop();
         _rampTimer = null;
+    }
+
+    // ================= Countdown Timer =================
+
+    // The machine is driven only when the timer is off entirely, or on and actively counting.
+    // In every other timer state (armed-idle, paused, finished) the device is held at 0.
+    private bool TimerGating => TimerEnabled && TimerState != ManualTimerState.Running;
+
+    private int Gate(int bpm) => TimerGating ? 0 : bpm;
+
+    // Pushes the current speed to the device immediately, honoring the gate. Called on every
+    // timer transition so the machine starts/stops the instant the state changes.
+    private void ReconcileDevice()
+    {
+        int commanded = Gate(DisplayedBpm);
+        _lastBleSentBpm = commanded;
+        _lastBleSentTickMs = Environment.TickCount;
+        if (Device is { } device)
+            _ = device.SetTargetBpmAsync(commanded);
+    }
+
+    partial void OnTimerEnableChoiceChanged(string value)
+    {
+        if (TimerEnabled)
+        {
+            // Arm: stop any live motion and hold at 0 until the countdown starts.
+            StopCountdown();
+            TimerState = ManualTimerState.Idle;
+        }
+        else
+        {
+            // Disabled: back to plain live manual mode; resume whatever the slider shows.
+            StopCountdown();
+            TimerState = ManualTimerState.Idle;
+        }
+        ReconcileDevice();
+    }
+
+    partial void OnTimerHoursChanged(int value)
+    {
+        int clamped = Math.Clamp(value, 0, 99);
+        if (clamped != value) TimerHours = clamped;
+    }
+
+    partial void OnTimerMinutesChanged(int value)
+    {
+        int clamped = Math.Clamp(value, 0, 59);
+        if (clamped != value) TimerMinutes = clamped;
+    }
+
+    partial void OnTimerSecondsChanged(int value)
+    {
+        int clamped = Math.Clamp(value, 0, 59);
+        if (clamped != value) TimerSeconds = clamped;
+    }
+
+    private bool CanStartOrPauseTimer() => TimerEnabled && TimerState switch
+    {
+        ManualTimerState.Running => true,
+        ManualTimerState.Paused => _remainingSeconds > 0,
+        _ => TotalConfiguredSeconds > 0
+    };
+
+    [RelayCommand(CanExecute = nameof(CanStartOrPauseTimer))]
+    private void StartOrPauseTimer()
+    {
+        switch (TimerState)
+        {
+            case ManualTimerState.Idle:
+                _initialTotalSeconds = TotalConfiguredSeconds;
+                if (_initialTotalSeconds <= 0) return;
+                _remainingSeconds = _initialTotalSeconds;
+                TimerState = ManualTimerState.Running;
+                StartCountdown();
+                ReconcileDevice();      // begins driving the machine at the armed speed
+                break;
+
+            case ManualTimerState.Running:
+                TimerState = ManualTimerState.Paused;
+                StopCountdown();
+                ReconcileDevice();      // gated → 0: machine pauses
+                break;
+
+            case ManualTimerState.Paused:
+                TimerState = ManualTimerState.Running;
+                StartCountdown();
+                ReconcileDevice();      // resumes driving from where it left off
+                break;
+        }
+    }
+
+    private bool CanResetTimer() => TimerState != ManualTimerState.Idle;
+
+    [RelayCommand(CanExecute = nameof(CanResetTimer))]
+    private void ResetTimer()
+    {
+        StopCountdown();
+        TimerState = ManualTimerState.Idle;
+        _remainingSeconds = _initialTotalSeconds;
+        WriteRemainingToFields();
+        ReconcileDevice();              // gated → 0: machine stops until Start
+    }
+
+    private void StartCountdown()
+    {
+        StopCountdown();
+        _countdownTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _countdownTimer.Tick += OnCountdownTick;
+        _countdownTimer.Start();
+    }
+
+    private void StopCountdown()
+    {
+        _countdownTimer?.Stop();
+        _countdownTimer = null;
+    }
+
+    private void OnCountdownTick(object? sender, EventArgs e)
+    {
+        _remainingSeconds--;
+        if (_remainingSeconds <= 0)
+        {
+            // Reached zero: stop the machine and re-arm at the initial value for an easy restart.
+            StopCountdown();
+            TimerState = ManualTimerState.Idle;
+            _remainingSeconds = _initialTotalSeconds;
+            WriteRemainingToFields();
+            ReconcileDevice();          // gated → 0
+            return;
+        }
+        WriteRemainingToFields();
+    }
+
+    // Mirrors _remainingSeconds into the H/M/S fields so they double as the live readout.
+    private void WriteRemainingToFields()
+    {
+        TimerHours = _remainingSeconds / 3600;
+        TimerMinutes = _remainingSeconds % 3600 / 60;
+        TimerSeconds = _remainingSeconds % 60;
     }
 }
